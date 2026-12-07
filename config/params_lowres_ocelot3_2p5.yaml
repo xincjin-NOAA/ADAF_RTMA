@@ -119,10 +119,11 @@ base_config: &BASE_CONFIG
   hold_out_obs: True
   hold_out_obs_ratio: 0.1
   # Fixed 10% hold-out, no blocks, no held-out loss: what the parquet path always did (it ignored
-  # these keys until the upstream sync); upstream's EXP recipe is 0.05 / 0.30 / 0.3 and weight 0.3.
+  # these keys until the upstream sync); upstream's EXP recipe is 0.05 / 0.30 / 0.3, centered blocks and weight 0.3 (AD-H).
   hold_out_ratio_min: 0.1
   hold_out_ratio_max: 0.1
   hold_out_block_prob: 0.0
+  station_blocking_type: "universal" # loader default; AD-H (EXP recipe) overrides to "centered"
   hold_out_block_min: 64
   hold_out_block_max: 192
   heldout_loss_weight: 0.0
