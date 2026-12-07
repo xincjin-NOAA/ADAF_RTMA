@@ -254,3 +254,8 @@ evaluation (C5) on the best checkpoint, then a row in the vs8 tables next to A7 
   GPU work ≈1.15 s/step; peak memory 106 GB vs 142 GB; validation 47 s vs 57 s. Still data-bound: 6 workers
   give ≈7 s per batch each (3.5 s/sample, as the CPU profile). AD-B estimate (4 GPUs, 48 CPUs, 6 workers/GPU,
   fraction 0.5 = 548 steps/epoch): ≈32 min/epoch at ≈420 GB (4 x 106), so --mem 450G.
+- 2026-12-07: C0–C6 committed (486b7dd). **AD-B submitted** (user): `experiments/adaf_vs1/ad_b_mi300x.sh`, 1 x 4 MI300X,
+  48 CPUs, 450G, 6 workers/GPU, `params_lowres_ocelot3_2p5.yaml` as is (fraction 0.5, ≈548 steps/epoch, 35 valid
+  bins), max_epochs 999 so the ≈33 h budget ends it: chain of 3 x 11 h jobs 28389485 -> 28389486 -> 28389487
+  (afterany, each resumes from `ckpt.tar`). Expect ≈32 min/epoch, ≈55–60 epochs. Run dir
+  `my_data/adaf/adaf_vs1/ad_b`. Do not edit the adaf_rtma checkout while it runs.
