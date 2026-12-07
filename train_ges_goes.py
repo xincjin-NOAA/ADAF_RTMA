@@ -180,10 +180,10 @@ class Trainer:
                                                                                                        train=True,
                                                                                                        fractional=True)
 
-            (self.valid_data_loader, self.valid_dataset, self.valid_sampler) = get_data_loader_ocelot3(self.params,
-                                                                                                       (self.params.ocelot3_valid_start_date, self.params.ocelot3_valid_end_date),
-                                                                                                       dist.is_initialized(),
-                                                                                                       train=True)
+            (self.valid_data_loader, self.valid_dataset) = get_data_loader_ocelot3(self.params,
+                                                                                   (self.params.ocelot3_valid_start_date, self.params.ocelot3_valid_end_date),
+                                                                                   dist.is_initialized(),
+                                                                                   train=False)
         else:
 
             (self.train_data_loader, self.train_dataset, self.train_sampler) = get_data_loader(self.params,

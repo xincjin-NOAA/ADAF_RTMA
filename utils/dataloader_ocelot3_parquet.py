@@ -6,9 +6,9 @@ per-timestep NetCDF files read by utils/dataloader_multifiles_ges_goes.py.
 Ported from the adaf repo (utils/data_loader_ocelot3_parquet.py) and adapted
 to this repo's conventions -- see docs/OCELOT3_ADAPTER.md. Differences from
 the adaf version:
-  * __getitem__ returns the *raw* 10-tuple this repo's Trainer.prepare_batch
+  * __getitem__ returns the *raw* 11-tuple this repo's Trainer.prepare_batch
     expects (gpu_assemble): (inp_pred, inp_obs, inp_sat, topo, field_tar,
-    obs_tar, field_mask, obs_tar_mask, lat, lon). field_obs_tar, the
+    obs_tar, field_mask, obs_tar_mask, heldout_mask, lat, lon). field_obs_tar, the
     residual and the input concat are done on the GPU by the Trainer, not here.
   * Channel order follows params.target_vars (q, t, u10, v10 by default)
     instead of a fixed (t, q, u10, v10), so per-channel loss logs line up.
@@ -33,15 +33,18 @@ Design decisions carried over unchanged from adaf:
     spfh_2maboveground), confirmed against the real urma_ok data.
 """
 import logging
+import os
 
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset, DistributedSampler, RandomSampler, Subset
 
 try:
     from orca_common.dataset_timeseries import ParquetDataManager, generate_binned_timestamp_list
     from orca_common.observation_config import load_observation_config
+    from orca_common.utils import DEFAULT_DTYPE
 except ModuleNotFoundError as e:
     if e.name != "orca_common":
         raise
@@ -50,7 +53,7 @@ except ModuleNotFoundError as e:
         "pip install -e /path/to/orca-common  (or pip install git+https://github.com/xincjin-NOAA/orca-common). "
         "See docs/OCELOT3_ADAPTER.md."
     ) from e
-from utils.dataloader_multifiles_ges_goes import FractionalDistributedSampler
+from utils.dataloader_multifiles_ges_goes import FractionalDistributedSampler, GetDataset
 from utils.ocelot3_grid_source import (
     build_grid_tree,
     flat_to_grid,
@@ -71,6 +74,14 @@ STATE_FEATURE_NAMES = {
 }
 CONVENTIONAL_INSTRUMENTS = {"t": "diag_t", "q": "diag_q", "u10": "diag_u", "v10": "diag_v"}
 
+# ocelot3_obs_space="background": factor from the obs' physical units to the background's.
+# GSI's q obs are g/kg, URMA's spfh is kg/kg; t (K) and u, v (m/s) already match.
+OBS_TO_BACKGROUND_UNITS = {"q": 1.0e-3}
+
+# URMA 2.5 km Lambert conformal grid (LoV, standard latitude), as orca_common's URMA_LAMBERT:
+# the background's u, v are grid-relative, GSI's station winds earth-relative.
+URMA_LAMBERT = (265.0, 25.0)
+
 # How many consecutive unreadable bins __getitem__ steps past before giving up.
 MAX_BAD_BIN_SKIPS = 24
 
@@ -79,6 +90,84 @@ logger = logging.getLogger(__name__)
 
 class MissingBinData(KeyError):
     """A bin's ges or anal state data couldn't be loaded."""
+
+####################
+
+class LeanStateManager(ParquetDataManager):
+    """ParquetDataManager for one gridded state instrument (ges or anal), computing only what
+    ADAF uses: features_norm, features_valid_mask, lat_deg, lon_deg.
+
+    Same file layout, cycles, fill-value replacement, NaN lat/lon drop, validity mask and
+    StandardScaler normalization as orca_common's get_data_for_bin + extract_features_from_df
+    for a state instrument (which has no QC filters, drop_rows, subsampling or outlier cut), so
+    the arrays are identical (checked by experiments/adaf_vs1/profile_loader.py --verify). It
+    skips what dominated the 2p5 background's load time: reading every column, the per-column
+    statistics computed for a debug log, and the position/time features ADAF does not use.
+    """
+
+    def get_data_for_bin(self, bin_name):
+        if bin_name in self.processed_data_cache:
+            return self.processed_data_cache[bin_name]
+        (obs_type, inst_cfgs), = self.observation_config.items()
+        (inst_name, cfg), = inst_cfgs.items()
+        feature_keys = list(cfg["features"])
+        columns = ["latitude", "longitude"] + feature_keys
+        file_base = cfg.get("zarr_name", inst_name)
+        date_part, hour = bin_name.split("=")[1].rsplit("_", 1)
+        year = date_part.split("-")[0]
+
+        def read(path):
+            df = pd.read_parquet(path, columns=columns)
+            if self.fill_values:
+                # df.replace(fill_values, NaN), column by column in numpy (pandas' replace was most
+                # of the read time); non-float columns keep pandas' replace and its dtype handling.
+                for c in df.columns:
+                    vals = df[c].to_numpy()
+                    if vals.dtype.kind != "f":
+                        df[c] = df[c].replace(self.fill_values, np.nan)
+                        continue
+                    hit = np.isin(vals, self.fill_values)
+                    if hit.any():
+                        vals = vals.copy()
+                        vals[hit] = np.nan
+                        df[c] = vals
+            return df
+
+        dfs = []
+        for cycle in self._cycles_for_hour(int(hour)):
+            try:
+                dfs.append(read(os.path.join(self.data_dir, f"{file_base}_{year}.parquet",
+                                             f"date={date_part}", f"cycle={cycle}")))
+            except Exception:
+                continue
+        if not dfs:  # old single-partition layout
+            try:
+                dfs = [read(os.path.join(self.data_dir, file_base + ".parquet", bin_name))]
+            except Exception as e:
+                logger.warning("Could not load %s for bin %s: %s", file_base, bin_name, e)
+        result = {obs_type: {}}
+        if dfs:
+            df = pd.concat(dfs, ignore_index=True).dropna(subset=["latitude", "longitude"])
+            if not df.empty:
+                features = np.array(df[feature_keys].values, copy=True)
+                valid = ~np.isnan(features)
+                features[~valid] = 0
+                stats = self.feature_stats.get(inst_name, {})
+                means = np.array([stats.get(k, [0, 1])[0] for k in feature_keys])
+                stds = np.array([stats.get(k, [0, 1])[1] for k in feature_keys])
+                scaler = StandardScaler()
+                scaler.mean_ = means
+                scaler.scale_ = np.where(stds > 0, stds, 1.0)
+                result[obs_type][inst_name] = {
+                    "features_norm": torch.tensor(scaler.transform(features), dtype=DEFAULT_DTYPE),
+                    "features_valid_mask": torch.tensor(valid, dtype=torch.bool),
+                    "lat_deg": df["latitude"].values,
+                    "lon_deg": df["longitude"].values,
+                }
+        self.processed_data_cache[bin_name] = result
+        if len(self.processed_data_cache) > self.cache_size:
+            self.processed_data_cache.popitem(last=False)
+        return result
 
 ####################
 
@@ -97,6 +186,19 @@ def infer_grid_shape(static_data_dir, pad_multiple=1):
     """(H, W) to set params.img_size_y/x to before the model is built."""
     _, _, (h, w) = load_static_grid(static_data_dir)
     return pad_shape(h, w, pad_multiple)
+
+
+def lambert_rotation_angle(lon_deg, lov=URMA_LAMBERT[0], latin=URMA_LAMBERT[1]):
+    """Angle (radians) between grid and earth axes on a Lambert conformal grid:
+    sin(latin) * (lon - LoV), as orca_common.evaluation_inference_utils._grid_to_earth_wind."""
+    dl = (np.asarray(lon_deg, dtype=np.float64) - lov + 180.0) % 360.0 - 180.0
+    return np.deg2rad(np.sin(np.deg2rad(latin)) * dl)
+
+
+def earth_to_grid_wind(u_earth, v_earth, angle):
+    """Inverse of orca_common's _grid_to_earth_wind: earth-relative (u, v) -> grid-relative."""
+    cos_a, sin_a = np.cos(angle), np.sin(angle)
+    return cos_a * u_earth - sin_a * v_earth, sin_a * u_earth + cos_a * v_earth
 
 
 def ocelot3_in_chans(params):
@@ -132,7 +234,21 @@ class Ocelot3ParquetDataset(Dataset):
             self.fill_values,
             _instrument_weights,
             _increment_stats,
-        ) = load_observation_config(exp_type="rtma_ok", config_name="urma_ok")
+        ) = load_observation_config(
+            exp_type=str(getattr(params, "ocelot3_exp_type", "rtma_ok") or "rtma_ok"),
+            config_name=str(getattr(params, "ocelot3_obs_config", "urma_ok") or "urma_ok"),
+        )
+        # How station obs are scaled before rasterizing:
+        #   "obs_stats"  (default, the OK runs): each instrument's own observation z-score.
+        #   "background": physical value -> background units -> the background's z-score, so an
+        #                 ob and the background at its cell are directly comparable (obs - ges = O-B).
+        self.obs_space = str(getattr(params, "ocelot3_obs_space", "obs_stats") or "obs_stats")
+        if self.obs_space not in ("obs_stats", "background"):
+            raise ValueError(f"ocelot3_obs_space must be 'obs_stats' or 'background', got {self.obs_space!r}")
+        # Rotate station winds earth -> grid-relative (URMA's frame); needs both u10 and v10.
+        self.rotate_wind = bool(getattr(params, "ocelot3_rotate_wind", False))
+        if self.rotate_wind and (self.obs_space != "background" or not {"u10", "v10"} <= set(self.state_vars)):
+            raise ValueError("ocelot3_rotate_wind needs ocelot3_obs_space='background' and both u10 and v10 in target_vars")
 
         if "state" not in self.observation_config or "ges" not in self.observation_config["state"]:
             raise ValueError("observation_config has no state/ges instrument -- check orca_common's obs_config_urma_ok.py.")
@@ -150,9 +266,25 @@ class Ocelot3ParquetDataset(Dataset):
             start.strftime("%m/%d"), end.strftime("%m/%d"), start.year, self.delta_time
         )
 
-        self.loader = ParquetDataManager(
+        # Three managers, so each read touches only what it needs: `loader` the background (one
+        # full-grid read per sample), `obs_loader` the station obs (read for each hour of the obs
+        # window), `anal_loader` the analysis. One manager for all instruments re-read and
+        # re-normalized the 3.7M-point 2p5 background for every earlier obs hour.
+        # ocelot3_lean_state (default True): LeanStateManager for ges/anal, same arrays, faster.
+        state_manager = LeanStateManager if getattr(params, "ocelot3_lean_state", True) else ParquetDataManager
+        self.loader = state_manager(
             data_dir=self.data_dir,
-            observation_config=self.observation_config,
+            observation_config={"state": {"ges": self.ges_cfg}},
+            feature_stats=self.feature_stats,
+            fill_values=self.fill_values,
+            delta_time=self.delta_time,
+        )
+        self.obs_loader = ParquetDataManager(
+            data_dir=self.data_dir,
+            # only the instruments of target_vars (e.g. not diag_ps, which ADAF does not use yet)
+            observation_config={"conventional": {
+                name: cfg for name, cfg in self.observation_config.get("conventional", {}).items()
+                if name in {CONVENTIONAL_INSTRUMENTS[v] for v in self.state_vars}}},
             feature_stats=self.feature_stats,
             fill_values=self.fill_values,
             delta_time=self.delta_time,
@@ -163,7 +295,7 @@ class Ocelot3ParquetDataset(Dataset):
         anal_zarr_name = self.ges_cfg.get("anal_zarr_name", "anal_urma")
         anal_obs_config = {"state": {"anal": {**self.ges_cfg, "zarr_name": anal_zarr_name}}}
         anal_feature_stats = {**self.feature_stats, "anal": self.feature_stats.get("ges", {})}
-        self.anal_loader = ParquetDataManager(
+        self.anal_loader = state_manager(
             data_dir=self.data_dir,
             observation_config=anal_obs_config,
             feature_stats=anal_feature_stats,
@@ -192,6 +324,8 @@ class Ocelot3ParquetDataset(Dataset):
         self.grid_lat = flat_to_grid(ges_probe["lat_deg"], self.grid_shape, name="ges.lat_deg")
         self.grid_lon = flat_to_grid(ges_probe["lon_deg"], self.grid_shape, name="ges.lon_deg")
         self.grid_tree = build_grid_tree(self.grid_lat, self.grid_lon)
+        if self.rotate_wind:
+            self.wind_angle = lambert_rotation_angle(self.grid_lon).astype(np.float32)
 
     ###
 
@@ -216,7 +350,9 @@ class Ocelot3ParquetDataset(Dataset):
 
     def _rasterize_obs(self, bin_name):
         """(n_vars, H, W) rasterized station obs for one hourly bin, 0 = no station."""
-        conv = self.loader.get_data_for_bin(bin_name).get("conventional", {})
+        if self.obs_space == "background":
+            return self._rasterize_obs_background(bin_name)
+        conv = self.obs_loader.get_data_for_bin(bin_name).get("conventional", {})
         out = np.zeros((len(self.state_vars),) + tuple(self.grid_shape), dtype=np.float32)
         for i, v in enumerate(self.state_vars):
             inst = conv.get(CONVENTIONAL_INSTRUMENTS[v])
@@ -228,6 +364,59 @@ class Ocelot3ParquetDataset(Dataset):
                 inst["lat_deg"][valid], inst["lon_deg"][valid], val[valid],
                 self.grid_lat, self.grid_lon, self.grid_shape, tree=self.grid_tree,
             )
+        return out
+
+    def _obs_physical(self, v, inst):
+        """(lat, lon, value) of the valid obs of instrument `inst`, value in the background's units."""
+        name = CONVENTIONAL_INSTRUMENTS[v]
+        mean, std = self.feature_stats[name]["observation"]
+        val = inst["features_norm"].numpy()[:, 0].astype(np.float64)  # 'observation' is feature 0
+        valid = inst["features_valid_mask"].numpy()[:, 0]
+        phys = (val[valid] * std + mean) * OBS_TO_BACKGROUND_UNITS.get(v, 1.0)
+        return np.asarray(inst["lat_deg"])[valid], np.asarray(inst["lon_deg"])[valid], phys
+
+    def _rasterize_with_presence(self, lat, lon, val):
+        """rasterize_points_to_grid (nearest cell, mean of the obs in a cell, 0 elsewhere) plus a
+        boolean mask of the cells that got an ob, from one KD-tree query."""
+        h, w = self.grid_shape
+        out = np.zeros((h, w), dtype=np.float32)
+        counts = np.zeros((h, w), dtype=np.int32)
+        ok = ~(np.isnan(lat) | np.isnan(lon) | np.isnan(val))
+        if np.any(ok):
+            _, idx = self.grid_tree.query(np.stack([lat[ok], lon[ok]], axis=1), k=1)
+            row, col = idx // w, idx % w
+            np.add.at(out, (row, col), val[ok])
+            np.add.at(counts, (row, col), 1)
+        present = counts > 0
+        out[present] = out[present] / counts[present]
+        return out, present
+
+    def _rasterize_obs_background(self, bin_name):
+        """Station obs in the background's units and z-score (and grid-relative winds when
+        ocelot3_rotate_wind), so obs minus background at a station cell is its O-B."""
+        conv = self.obs_loader.get_data_for_bin(bin_name).get("conventional", {})
+        shape = tuple(self.grid_shape)
+        phys, present = {}, {}
+        for v in self.state_vars:
+            inst = conv.get(CONVENTIONAL_INSTRUMENTS[v])
+            if inst is None:
+                phys[v] = np.zeros(shape, dtype=np.float32)
+                present[v] = np.zeros(shape, dtype=bool)
+                continue
+            lat, lon, val = self._obs_physical(v, inst)
+            # 0 m/s is a valid wind, so presence is tracked apart from the value.
+            phys[v], present[v] = self._rasterize_with_presence(lat, lon, val)
+        if self.rotate_wind:
+            # Both components are needed to rotate; a cell with only one is dropped.
+            both = present["u10"] & present["v10"]
+            u_g, v_g = earth_to_grid_wind(phys["u10"], phys["v10"], self.wind_angle)
+            phys["u10"], phys["v10"] = np.where(both, u_g, 0), np.where(both, v_g, 0)
+            present["u10"] = present["v10"] = both
+        out = np.zeros((len(self.state_vars),) + shape, dtype=np.float32)
+        ges_stats = self.feature_stats["ges"]
+        for i, v in enumerate(self.state_vars):
+            mean, std = ges_stats[STATE_FEATURE_NAMES[v]]
+            out[i] = np.where(present[v], (phys[v] - mean) / std, 0)
         return out
 
     @staticmethod
@@ -267,6 +456,12 @@ class Ocelot3ParquetDataset(Dataset):
 
     ###
 
+    def _heldout_mask(self, station_mask, bin_idx):
+        """(H, W) float mask of held-out station cells: the NetCDF loader's
+        GetDataset._heldout_mask (random hold_out_ratio_min..max fraction when training, fixed
+        hold_out_obs_ratio otherwise, optional block hold-out), so both paths hold out alike."""
+        return GetDataset._heldout_mask(self, station_mask, bin_idx)
+
     def __getitem__(self, idx):
         # A bin with unreadable ges/anal is replaced by the next readable one, so a few bad
         # partitions don't kill the run (the default collate can't take a None sample).
@@ -274,13 +469,13 @@ class Ocelot3ParquetDataset(Dataset):
         for k in range(min(n, MAX_BAD_BIN_SKIPS + 1)):
             bin_name = self.binned_samples[(idx + k) % n]
             try:
-                return self._load_bin(bin_name)
+                return self._load_bin(bin_name, (idx + k) % n)
             except MissingBinData as e:
                 logger.warning("Skipping bin: %s", e)
         raise RuntimeError(f"No readable ges/anal data in {MAX_BAD_BIN_SKIPS + 1} consecutive bins "
                            f"starting at {self.binned_samples[idx]} -- check data_dir={self.data_dir!r}.")
 
-    def _load_bin(self, bin_name):
+    def _load_bin(self, bin_name, bin_idx):
         h, w = self.grid_shape
 
         inp_pred, field_mask = self._state_grid_and_mask(self.loader, "ges", bin_name)
@@ -290,10 +485,13 @@ class Ocelot3ParquetDataset(Dataset):
         obs_tar = obs[:, -1]
         obs_tar_mask = obs_tar != 0
 
-        # Hold out stations from the model's input only; the target keeps them.
+        # Hold out stations (any variable at the analysis hour) from the model's input at every
+        # hour of the window; the target keeps them, and heldout_mask marks them for the
+        # held-out loss and metric.
+        heldout_mask = np.zeros((h, w), dtype=np.float32)
         if self.params.hold_out_obs:
-            obs_mask = self._build_obs_mask(obs[0, 0], self.params.hold_out_obs_ratio, self.params.obs_mask_seed)
-            obs = obs * ~obs_mask
+            heldout_mask = self._heldout_mask(obs_tar_mask.any(axis=0), bin_idx)
+            obs = obs * (1 - heldout_mask)
         inp_obs = obs.reshape((-1, h, w))
 
         topo = self.terrain[np.newaxis, :, :]
@@ -304,7 +502,7 @@ class Ocelot3ParquetDataset(Dataset):
         lat, lon = self._padded_lat_lon()
 
         return (pad(inp_pred), pad(inp_obs), pad(inp_sat), pad(topo), pad(field_tar), pad(obs_tar),
-                pad(field_mask), pad(obs_tar_mask), lat, lon)
+                pad(field_mask), pad(obs_tar_mask), pad(heldout_mask), lat, lon)
 
 ####################
 
@@ -318,6 +516,8 @@ def get_data_loader_ocelot3(params, date_range, distributed, train, fractional=F
     """
     start_date, end_date = date_range
     dataset = Ocelot3ParquetDataset(params, start_date, end_date, train)
+    # train=False (validation): fixed hold-out (hold_out_obs_ratio, seeded per bin, no blocks),
+    # unshuffled DistributedSampler, last partial batch kept -- as the NetCDF get_data_loader.
 
     valid_fraction = float(getattr(params, "valid_sample_fraction", 1.0))
     if not fractional and valid_fraction < 1.0:
@@ -334,7 +534,7 @@ def get_data_loader_ocelot3(params, date_range, distributed, train, fractional=F
         if fractional:
             sampler = FractionalDistributedSampler(dataset, sample_fraction=sample_fraction, seed=seed, drop_last=True)
         else:
-            sampler = DistributedSampler(dataset, shuffle=train, seed=seed)
+            sampler = DistributedSampler(dataset, shuffle=train, seed=seed, drop_last=False)
     elif train:
         generator = torch.Generator()
         generator.manual_seed(seed)
@@ -351,8 +551,8 @@ def get_data_loader_ocelot3(params, date_range, distributed, train, fractional=F
         num_workers=num_workers,
         prefetch_factor=params.prefetch_factor if num_workers > 0 else None,
         shuffle=False,
-        sampler=sampler if train else None,
-        drop_last=True,
+        sampler=sampler,
+        drop_last=train,
         pin_memory=torch.cuda.is_available(),
     )
 
