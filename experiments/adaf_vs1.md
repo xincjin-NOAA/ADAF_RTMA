@@ -162,11 +162,11 @@ Dates as vs8: train 2023, validate on a fixed subset of 2024 (`valid_sample_frac
 | Run | What | Why |
 |---|---|---|
 | **AD0** smoke | 1 GPU, a few days of 2023, 2 epochs | C1–C3 run end to end; obs/background checks from C2/C3 on real batches |
-| **ADP** profile | 4 GPUs, 100 steps, `num_workers` 5 / 10 / 16 | s/step, data wait, GPU memory -> epochs that fit in 33 h |
+| ~~**ADP** profile~~ | dropped: the 1-GPU C6 profile (job 28365576) gave s/step, data wait and memory | |
 | **AD-B** baseline | `ocelot3_base` settings on 2p5: depths [4, 4], embed 64, patch 1, `learn_residual: true`, batch 2/GPU, lr 7e-4, ReduceLROnPlateau, `hold_out_obs` 10% of stations | the ADAF number for the vs8 table |
 | **AD-H** | AD-B with upstream's EXP recipe: random 5–30% / block hold-out (C8), `heldout_loss_weight` 0.3 | does training on unseen stations help at URMA's unseen stations (section 1a) |
 
-AD-H starts only after AD-B's `_cv03wf` score is in.
+AD-H was to start after AD-B's score; it runs alongside AD-B instead (user, 2026-12-07).
 
 **No no-residual run (dropped 2026-12-07).** `learn_residual: false` makes the model predict the full
 analysis instead of the correction to the background. On OK it was already tested and lost: 2 m T RMSE
@@ -178,16 +178,33 @@ evaluation (C5) on the best checkpoint, then a row in the vs8 tables next to A7 
 ## 4. Order
 
 1. C0 (+ OK smoke rerun), C1–C3 + unit tests, AD0 smoke.
-2. ADP profile; C6 if data loading dominates; fix the epoch count for the 33 h budget.
+2. ~~ADP profile~~; C6 (done: 3.5 s/step on 1 GPU); the 33 h budget ends training (max_epochs 999).
 3. C4 + C5 (test output and evaluator), checked on AD0's checkpoint (scores need not be good, only
    the pipeline).
-4. AD-B; test and score.
-5. AD-H.
+4. AD-B (submitted) and AD-H (submitted, after its smoke test); test and score both with C4/C5.
 
 ## 5. Decisions needed
 
 - Include ps (C7) now or later.
-- Whether AD-H runs, or only AD-B.
+- ~~Whether AD-H runs~~: yes, alongside AD-B (user, 2026-12-07).
+
+## 5b. Where the code and runs live (2026-12-07)
+
+| Checkout | Branch / commit | Used by | Notes |
+|---|---|---|---|
+| `git/adaf_rtma` | `feature/urma_2p5` (e3c1fc7: C0–C6, AD-B script) | AD-B chain 28389485–87 (reloads code each job) | do not edit while AD-B runs; its copy of this log stops at AD-B |
+| `git/adaf_rtma-adh` | detached at 0011c07 (C8 config key, AD-H scripts) | AD-H smoke 28389886, chain 28389887–89 | frozen; never edit |
+| `git/adaf_rtma-eval` | `feature/urma_2p5_eval` (from e3c1fc7; 0011c07 + uncommitted C4) | C4 tests (`predict_urma_cv03.py`) | **current copy of this log**; development happens here |
+| `git/orca-common-adaf` | `feature/adaf_urma_eval` (from `develop` 11d6310; uncommitted C5) | ADAF evals (`ORCA_COMMON_DIR=` this path) | `orca-common` itself stays on `develop` for the vs8 evals |
+
+Uncommitted until the AD0 pipeline check (test 28389909 -> eval 28389910) passes: `predict_urma_cv03.py`,
+`experiments/adaf_vs1/test_cv03wf_mi300x.sh`, this log (adaf_rtma-eval); `AdafUrmaEvaluator` (orca-common-adaf).
+Nothing pushed. After AD-B and AD-H finish: merge `feature/urma_2p5_eval` into `feature/urma_2p5`, and
+`feature/adaf_urma_eval` into orca-common `develop` (both need the user's OK), then remove the worktrees.
+
+Run outputs (rstprod, mode 750): `/scratch3/NCEPDEV/da/Xin.C.Jin/my_data/adaf/adaf_vs1/` — `ad_b/`, `ad_h/`,
+`ad_h_smoke/`, `ad0/`, `c6prof_6w/`, `logs/`, and test outputs in `<run>/test_outputs/<tag>/`. Eval figures:
+`orca-common/figures/urma_2p5/adaf_urma_<run>_<tag>_incnorm0/`.
 
 ## 6. Log
 
@@ -259,3 +276,61 @@ evaluation (C5) on the best checkpoint, then a row in the vs8 tables next to A7 
   bins), max_epochs 999 so the ≈33 h budget ends it: chain of 3 x 11 h jobs 28389485 -> 28389486 -> 28389487
   (afterany, each resumes from `ckpt.tar`). Expect ≈32 min/epoch, ≈55–60 epochs. Run dir
   `my_data/adaf/adaf_vs1/ad_b`. Do not edit the adaf_rtma checkout while it runs.
+- 2026-12-07: **AD-H submitted alongside AD-B** (user, option 4). C8 needs no loader code: the parquet loader
+  already uses `GetDataset._heldout_mask` (C0), and EXP was tuned on the same 2345 x 1597 grid, so its
+  64–192 px blocks carry over. Only `station_blocking_type` was added to the 2p5 config (default "universal",
+  unchanged) so AD-H can override it. AD-H = AD-B + `--hold_out_ratio_min 0.05 --hold_out_ratio_max 0.30
+  --hold_out_block_prob 0.3 --station_blocking_type centered --heldout_loss_weight 0.3`, run from the frozen
+  worktree `adaf_rtma-adh` (detached at 0011c07): 1-GPU smoke 28389886 (1 epoch of 2 days; the held-out loss
+  never ran on the parquet path) -> chain 28389887 (afterok) -> 28389888 -> 28389889. Run dir `adaf_vs1/ad_h`.
+- 2026-12-07: C4/C5 written. Branch `feature/urma_2p5_eval` (worktree `adaf_rtma-eval`): `predict_urma_cv03.py`
+  writes Aardvark's test format (bins/date=<bin>.pt: lon_deg, lat_deg, y_hat, y_target as normalized
+  increments without increment_stats, ges physical, valid_mask; date=<bin>_raw.pt: urmacv_* copied from
+  aardvark's `urma_cv03_arrays`) under `my_data/adaf/adaf_vs1/<run>/test_outputs/<tag>/`; job script
+  `experiments/adaf_vs1/test_cv03wf_mi300x.sh`. orca-common branch `feature/adaf_urma_eval` (worktree
+  `orca-common-adaf`): `AdafUrmaEvaluator(AardvarkEvaluator)`, model key `adaf_urma`, channels remapped from
+  metadata.json (no ps), so `ORCA_EVAL_EXPS="adaf_urma@<run>:<tag>:0:0"` with
+  `ORCA_COMMON_DIR=.../orca-common-adaf`. Pipeline check on AD0's checkpoint, 8 bins: test 28389909 -> eval 28389910.
+- 2026-12-08: **AD-B raced on H100.** The MI300X partition is full (a 757-job queue of 1-GPU jobs from another
+  account is backfilling every gap), so no 4-GPU job of ours has started there. Submitted an H100 twin of the AD-B
+  chain: `experiments/adaf_vs1/ad_b_h100.sh` (gpu-ai4wp, 2 nodes x 2 H100 = 4 GPUs, same global batch, 24 CPUs and
+  260G per node, 6 workers per GPU, env `test_adaf_rtma`, same checkout `git/adaf_rtma` and run dir `ad_b`),
+  chain 28438941 -> 28438942 -> 28438943 (afterany, 11 h each). Upstream trains this model on the same grid on
+  2 x 2 H100, so GPU memory should fit. Race rule (file `ad_b/.platform`): the first H100 segment to start holds
+  the MI300X chain 28389485-87 if its first job is still pending, trains, and cancels it after 30 min of healthy
+  training (releases it if training dies before that). If the MI300X job starts first, the H100 segment exits
+  and cancels the rest of the H100 chain. AD-H stays MI300X-only for now.
+- 2026-12-08: **H100 won the AD-B race.** 28438941 started 00:30 UTC on u20g09 + u23g08, held the MI300X chain,
+  and after 30 min of healthy training cancelled it (28389485-87 CANCELLED 01:03). At 32 min all 4 H100 at 100%
+  with ≈58 GB of 80 GB in use; only warnings are the expected missing 2022-12-31_22/23 obs partitions. AD-B now
+  runs as the H100 chain 28438941 -> 28438942 -> 28438943.
+- 2026-12-08: **AD-H and the C4 test moved to H100** (user). New scripts in this worktree:
+  `experiments/adaf_vs1/ad_h_smoke_h100.sh` (1 H100), `ad_h_h100.sh` (2 x 2 H100, as `ad_b_h100.sh` without the race
+  guard; runs the frozen `adaf_rtma-adh`), `test_cv03wf_h100.sh` (1 H100). Env `test_adaf_rtma`, gpu-ai4wp.
+  AD-H smoke 28459841 -> chain 28459842 (afterok) -> 28459843 -> 28459844; test 28459845 (AD0 checkpoint,
+  8 bins) -> eval 28389910 (re-pointed). MI300X jobs 28389886-89 and 28389909 held as a fallback.
+  **Maintenance:** a system-wide `downtime` reservation starts 2026-12-08 12:00 UTC (all H100, MI300X and
+  compute nodes). 28459842 was cut to 8:15 so it can run before it (it resumes from `ckpt.tar` after);
+  AD-B's 28438941 ends by 11:30; later segments wait until after the maintenance.
+- 2026-12-08: **AD-H smoke passed on H100** (28459841, 7 min, 1 H100): 1 epoch of 24 steps, train loss 0.0204,
+  **training held-out loss 0.0956** (the held-out term runs on the parquet path), valid 0.0158, held-out MSE
+  0.0573 (analysis 0.0342, GES 0.0575); checkpoints written, no NaN; only the expected missing 2022-12-31_22/23
+  partitions. C4 test on H100 also passed (28459845: 8 bins in 89 s) -> eval 28389910. AD-H segment 1
+  (28459842, 8:15) is queued.
+- 2026-12-08: **C4/C5 pipeline check passed** (test 28459845 on H100 -> eval 28389910, AD0 checkpoint, 8 bins):
+  all held-out sections written (post CV, GSI operator, nearest point) with background, URMA 03 and target rows.
+  AD0 (2-epoch smoke model) is about the background, as expected: post CV RMSE T 1.523 (bg 1.520, URMA 03 1.260),
+  q 0.446 g/kg (0.447, 0.376), u 1.825 (1.878, 1.761), v 1.849 (1.890, 1.754). The maps failed (`KeyError
+  'obs_anal'`: ADAF's files carry only URMA's held-out obs, and `plot_map`'s caption read the all-obs RMSE
+  unconditionally); fixed in `orca-common-adaf` `vis_0.py` (skip that line when missing), uncommitted.
+- 2026-12-08 05:55 UTC: **pending segments merged into one job each** (user: one job long enough to finish, no
+  resume segments). AD-B: 28438942/43 cancelled, replaced by 28481374 (22:00 = rest of the 33 h budget after the
+  11 h segment 1; afterany:28438941, resumes from `ckpt.tar`). AD-H: 28459843/44 cancelled, replaced by 28481375
+  (25:15 = 33 h minus the 7:45 segment 1; afterany:28459842). Both start after the 12:00 maintenance.
+- 2026-12-08 ~13:00 UTC: **AD-B and AD-H moved to MI300X** (user: all jobs to MI300X). H100 jobs 28481374/75 and the held
+  MI300X AD-H chain 28389886-89 cancelled; single jobs on gpu-ai4wp, 1 x 4 MI300X, `rocm_adaf_venv`, resuming from
+  the H100 segment's `ckpt.tar`: AD-B `ad_b_mi300x.sh` 28517768 (22:00), AD-H `ad_h_mi300x.sh` 28517769 (25:15).
+  MI300X is ≈4x slower per epoch than 2 x 2 H100 (≈32 vs 8.4 min), so the same 33 h budget gives fewer epochs.
+- 2026-12-08 ~13:00 UTC: H100 segment 1 of AD-B (28438941, 11:00) and AD-H (28459842, 7:45) stopped at their limits
+  before the maintenance, each leaving `ckpt.tar`. The held AD0 MI300X test 28389909 was cancelled (its H100 twin
+  28459845 passed). Only AD-B 28517768 and AD-H 28517769 (MI300X) remain.
