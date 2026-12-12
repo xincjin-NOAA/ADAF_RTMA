@@ -54,6 +54,13 @@ def load_static_grid(static_data_dir):
         os.path.join(static_data_dir, "urma2p5_slmask_nolakes.npz")
     )["slmask"].astype(np.float32)
 
+    # The full-domain urma2p5_terrain.npy is labelled (2345, 1597), but its flat data is
+    # laid out 1597 rows x 2345 columns, the slmask's and the state grid's row-major order
+    # (ocelot's decoder_context.grid_layout; checked against surface pressure). Keep the
+    # flat order and take the slmask's 2D shape.
+    if terrain.ndim == 2 and terrain.shape == slmask.shape[::-1] and terrain.shape != slmask.shape:
+        terrain = terrain.reshape(slmask.shape)
+
     if terrain.shape != slmask.shape:
         raise ValueError(
             f"terrain shape {terrain.shape} != slmask shape {slmask.shape}; "

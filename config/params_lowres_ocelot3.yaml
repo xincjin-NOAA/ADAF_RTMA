@@ -15,7 +15,7 @@ base_config: &BASE_CONFIG
   save_model_freq: 1
   valid_frequency: 1
   valid_max_files: 1200
-  heldout_metric_source: metar
+  heldout_metric_source: all # station data carry no source label; the trainer requires 'all'
   optimizer_type: "AdamW"
   weight_decay: 0.01
   scheduler: "ReduceLROnPlateau"
@@ -54,6 +54,11 @@ base_config: &BASE_CONFIG
   ocelot3_static_data_dir: "/scratch3/NCEPDEV/da/Xin.C.Jin/my_data/urma_ok" # urma2p5_terrain.npy / urma2p5_slmask_nolakes.npz
   ocelot3_delta_time: 1 # hours between bins
   ocelot3_pad_multiple: None # None = auto (1 for arch lowres, patch_size*window_size for flat)
+  ocelot3_exp_type: "rtma_ok" # orca_common load_observation_config exp_type
+  ocelot3_obs_config: "urma_ok" # orca_common obs_config_<name>.py
+  ocelot3_obs_space: "obs_stats" # obs_stats (own z-score) | background (background units and z-score)
+  ocelot3_rotate_wind: False # rotate station u, v earth -> URMA grid-relative (needs obs_space background)
+  ocelot3_lean_state: True # read ges/anal with LeanStateManager (same arrays as orca_common, faster)
   ocelot3_train_start_date: "2022-01-01" # start/end must be in the same year
   ocelot3_train_end_date: "2022-12-31"
   ocelot3_valid_start_date: "2023-01-01"
@@ -112,12 +117,14 @@ base_config: &BASE_CONFIG
   target: "analysis_obs"
   hold_out_obs: True
   hold_out_obs_ratio: 0.1
-  hold_out_ratio_min: 0.05
-  hold_out_ratio_max: 0.30
-  hold_out_block_prob: 0.3
+  # Fixed 10% hold-out, no blocks, no held-out loss: what the parquet path always did (it ignored
+  # these keys until the upstream sync); upstream's EXP recipe is 0.05 / 0.30 / 0.3 and weight 0.3.
+  hold_out_ratio_min: 0.1
+  hold_out_ratio_max: 0.1
+  hold_out_block_prob: 0.0
   hold_out_block_min: 64
   hold_out_block_max: 192
-  heldout_loss_weight: 0.3
+  heldout_loss_weight: 0.0
   heldout_loss_source: all
   train_obs_source: metar
   learn_residual: True
