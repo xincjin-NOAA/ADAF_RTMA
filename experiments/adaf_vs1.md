@@ -334,3 +334,33 @@ Run outputs (rstprod, mode 750): `/scratch3/NCEPDEV/da/Xin.C.Jin/my_data/adaf/ad
 - 2026-12-08 ~13:00 UTC: H100 segment 1 of AD-B (28438941, 11:00) and AD-H (28459842, 7:45) stopped at their limits
   before the maintenance, each leaving `ckpt.tar`. The held AD0 MI300X test 28389909 was cancelled (its H100 twin
   28459845 passed). Only AD-B 28517768 and AD-H 28517769 (MI300X) remain.
+- 2026-12-08 22:21 UTC: **AD-H 28517769 failed** after 2:54 on MI300X: a DataLoader worker on rank 3 died with a
+  segmentation fault (during the optimizer step). MaxRSS 472 GB against --mem 450G (AD-B 28517768 is at the same
+  472 GB), so memory pressure is the likely cause. ckpt.tar from 22:19 (one epoch lost at most). Resubmitted as
+  28526693 (700G, 22:20 = the rest of the 33 h budget, resumes from ckpt.tar).
+- 2026-12-08 23:45 UTC: **interim tests of the running AD-B and AD-H** (user): their current `best_ckpt.tar` copied to
+  `best_ckpt_20261208T2344.tar` (training keeps overwriting the original; AD-B's from 23:39, AD-H's from 23:31), full 2025
+  `_cv03wf` test on 1 MI300X (gpu-ai4wp) -> eval (orca-common-adaf, `adaf_urma@<run>:best_ckpt_20261208T2344_2025-01-01_2025-12-31_day8_cv03wf:0:0`):
+  AD-B test 28529329 -> eval 28529330; AD-H test 28529331 -> eval 28529332.
+- 2026-12-09 00:47 UTC: **interim scores** (evals 28529330 / 28529332 done; added to ocelot3-vs8
+  `experiments/urma_2p5_vs8_results.md`). Held-out post CV T/q/u/v: AD-B 1.439 / 0.853 / 1.588 / 1.654,
+  AD-H 1.241 / 0.762 / 1.390 / 1.455 (URMA 03 1.317 / 0.885 / 1.697 / 1.746; K2 1.218 / 0.781 / 1.359 / 1.407).
+  Nearest point: AD-B 1.904 / 0.952 / 1.766 / 2.061 (T worse than the background, 1.869), AD-H 1.602 / 0.842 /
+  1.467 / 1.800. Grid t/q/u/v: AD-B 0.373 / 0.215 / 0.266 / 0.268, AD-H 0.444 / 0.273 / 0.315 / 0.316 (no ps).
+  AD-H: best q of any run (post CV) and best T/q/u/v at the nearest point; AD-B: T at stations is its weak point.
+- 2026-12-09: **Final tests queued** (user): `afterany` on the training jobs (`max_epochs` 999, so they end at their
+  time limit), final `best_ckpt.tar`, tag `final_best_2025-01-01_2025-12-31_day8_cv03wf`, 1 MI300X gpu-ai4wp, 1:00:
+  AD-B test 28541172 (after 28517768) -> eval 28541177; AD-H test 28541173 (after 28526693) -> eval 28541178
+  (orca-common-adaf). These replace the interim rows in the vs8 results.
+- 2026-12-09 12:02: **Second interim test** (user): `best_ckpt.tar` copied to `best_ckpt_20261209T1202.tar`
+  (AD-B best from 10:06, AD-H from 10:36); AD-B test 28603182 -> eval 28603187, AD-H 28603183 -> 28603188
+  (orca-common-adaf); tag `best_ckpt_20261209T1202_2025-01-01_2025-12-31_day8_cv03wf`.
+- 2026-12-09 ~21:00: AD-B and AD-H trainings ended at their time limits (17:28, 20:50). Final tests moved from
+  MI300X (28541172/3, est. start 2026-12-10 21:00) to H100 (`test_cv03wf_h100.sh`, ai4wp): AD-B 28638607,
+  AD-H 28638608, same `best_ckpt.tar` and tag `final_best_2025-01-01_2025-12-31_day8_cv03wf`; evals 28541177/8
+  re-pointed to them. Interim tests ran on MI300X, so final vs interim differences include the GPU type.
+- 2026-12-09 ~21:50: **Final scores** (H100 tests, evals 28541177/8 done). Post CV T/q/u/v: AD-B 1.478 / 0.853 /
+  1.586 / 1.657, AD-H 1.187 / 0.747 / 1.390 / 1.451. Nearest point: AD-B 1.976 / 0.953 / 1.765 / 2.063, AD-H
+  1.549 / 0.822 / 1.469 / 1.801. Grid t/q/u/v: AD-B 0.370 / 0.214 / 0.264 / 0.266, AD-H 0.382 / 0.248 / 0.292 /
+  0.294. AD-B's best checkpoint is still the 10:06 one (final vs second interim differs by <= 0.005, H100 vs
+  MI300X); AD-H's moved to 20:34 and improved T and q. Results md, presentation md and vs8 charts updated.
